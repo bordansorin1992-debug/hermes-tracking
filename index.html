@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Hermes Tracking">
+
+<meta charset="UTF-8">
+<title>Liefertracking Hermes 2026</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Hermes Tracking">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://html2canvas.hertzen.com/dist/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<h1>Liefertracking Hermes 2026</h1>
+
+<div class="config">
+  <label>Target lunar Geliefert: <input id="target-geliefert" type="number" min="0"></label>
+  <label>Target Gesamt €: <input id="target-gesamt" type="number" min="0" step="0.01"></label>
+</div>
+
+<div class="tabs" id="tabs"></div>
+
+<div id="content"></div>
+
+<div class="chart-container">
+  <h2>Jahresübersicht 2026</h2>
+  <canvas id="yearChart"></canvas>
+</div>
+
+<div class="final-summary" id="year-summary">
+  <h2>Jahreszusammenfassung 2026</h2>
+  <div class="dashboard">
+    <div class="stat">📦 Geliefert <b id="year-geliefert">0</b></div>
+    <div class="stat">🔄 Retouren <b id="year-pickup">0</b></div>
+    <div class="stat">🏪 Shop Gesamt <b id="year-shop">0</b></div>
+    <div class="stat">🚗 Km <b id="year-km">0</b></div>
+    <div class="stat highlight">💰 Gesamt € <b id="year-gesamt-euro">0.00</b></div>
+    <div class="stat">⛽ Fuel € <b id="year-fuel-euro">0.00</b></div>
+    <div class="stat highlight">💰 Nett € <b id="year-nett-euro">0.00</b></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+const Config = {
+  costs: { delivery: 1.10, pickup: 0.70, shop: 0.25 },
+  year: 2026,
+  baseFuelMonthly: 450,
+  typicalFuelings: 5,
+  minFuelProj: 350,
+  maxFuelProj: 550
+};
+
+const Constants = {
+  months: ["Januar","Februar","März","April","Mai","Juni","Juli","August","September","Oktober","November","Dezember"],
+  weekdays: ["Sonntag","Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag"]
+};
+
+const $ = sel => document.querySelector(sel);
+const $$ = sel => [...document.querySelectorAll(sel)];
+const formatNum = (n, dec = 2) => (Number(n)||0).toFixed(dec);
+
+let yearChart = null;
+const { jsPDF } = window.jspdf;
+
+const saveData = () => {
+  const data = {};
+  $$(`[data-key]`).forEach(el => data[el.dataset.key] = el.value);
+  data.target_geliefert = $('#target-geliefert').value;
+  data.target_gesamt = $('#target-gesamt').value;
+  localStorage.setItem("liefertracking-hermes-2026", JSON.stringify(data));
+};
+
+const loadData = () => {
+  const saved = localStorage.getItem("liefertracking-hermes-2026");
+  if (saved) {
+    const data = JSON.parse(saved);
+    Object.entries(data).forEach(([k, v]) => {
+      const el = $(`[data-key="${k}"]`) || $(`#target-${k.replace('target_', '')}`);
+      if (el) el.value = v;
+    });
+  }
+  // Defaults
+  if (!$('#target-geliefert').value) $('#target-geliefert').value = 4200;
+  if (!$('#target-gesamt').value) $('#target-gesamt').value = 5000;
+  for (let i = 0; i < 12; i++) calculateMonth(`m${i}`);
+  updateYearChart();
+  updateAnnualStats();
+};
+
+const calculateMonth = monthId => {
+  const rows = $$(`#${monthId} tr.workday`);
+  if (!rows.length) return;
+
+  let prevKm = null;
+  let numJaGetankt = 0;
+  let totalFuelEuro = 0;
+
+  const totals = {
+    geladen: 0, ungeliefert: 0, geliefert: 0,
+    pickup: 0, shopAbgabe: 0, shopAbholung: 0,
+    liter: 0, euro: 0, km: 0,
+    workDays: rows.length, completedDays: 0
+  };
+
+  rows.forEach((row, i) => {
+    const inputs = {
+      kmStart: +row.querySelector('[data-key$="-kmStart"]').value || 0,
+      geladen: +row.querySelector('[data-key$="-geladen"]').value || 0,
+      ungeliefert: +row.querySelector('[data-key$="-ungeliefert"]').value || 0,
+      pickup: +row.querySelector('[data-key$="-pickup"]').value || 0,
+      shopAbgabe: +row.querySelector('[data-key$="-shopAbgabe"]').value || 0,
+      shopAbholung: +row.querySelector('[data-key$="-shopAbholung"]').value || 0,
+      liter: +row.querySelector('[data-key$="-liter"]').value || 0,
+      euro: +row.querySelector('[data-key$="-euro"]').value || 0,
+      getankt: row.querySelector('[data-key$="-getankt"]').value === "Ja"
+    };
+
+    const kmDay = (i > 0 && prevKm !== null) ? Math.max(0, inputs.kmStart - prevKm) : 0;
+    row.querySelector('[data-key$="-kmTag"]').value = kmDay;
+    prevKm = inputs.kmStart;
+
+    const delivered = Math.max(inputs.geladen - inputs.ungeliefert, 0);
+    const costPakete = delivered * Config.costs.delivery;
+    const costShop = (inputs.shopAbgabe + inputs.shopAbholung) * Config.costs.shop;
+    const costRetouren = inputs.pickup * Config.costs.pickup;
+    const totalDayCost = costPakete + costShop + costRetouren;
+
+    if (inputs.getankt) {
+      numJaGetankt++;
+      totalFuelEuro += inputs.euro;
+    }
+
+    row.querySelector('[data-key$="-geliefert"]').value = delivered;
+    row.querySelector('[data-key$="-shopGesamt"]').value = inputs.shopAbgabe + inputs.shopAbholung;
+    row.querySelector('[data-key$="-paketeEuro"]').value = formatNum(costPakete);
+    row.querySelector('[data-key$="-shopEuro"]').value = formatNum(costShop);
+    row.querySelector('[data-key$="-retourenEuro"]').value = formatNum(costRetouren);
+    row.querySelector('[data-key$="-totalEuro"]').value = formatNum(totalDayCost);
+
+    totals.geladen += inputs.geladen;
+    totals.ungeliefert += inputs.ungeliefert;
+    totals.geliefert += delivered;
+    totals.pickup += inputs.pickup;
+    totals.shopAbgabe += inputs.shopAbgabe;
+    totals.shopAbholung += inputs.shopAbholung;
+    totals.liter += inputs.liter;
+    totals.euro += inputs.euro;
+    totals.km += kmDay;
+
+    if (inputs.geladen || inputs.ungeliefert || inputs.pickup || inputs.shopAbgabe || inputs.shopAbholung || inputs.liter || inputs.euro || inputs.kmStart) {
+      totals.completedDays++;
+    }
+  });
+
+  const rate = totals.geladen ? (totals.geliefert / totals.geladen * 100).toFixed(1) : "0.0";
+
+  const avgGeliefert = totals.completedDays ? totals.geliefert / totals.completedDays : 0;
+  const avgShop = totals.completedDays ? (totals.shopAbgabe + totals.shopAbholung) / totals.completedDays : 0;
+
+  const projGeliefert = Math.round(avgGeliefert * totals.workDays);
+  const projShop = Math.round(avgShop * totals.workDays);
+
+  let projFuelEuro = Config.baseFuelMonthly;
+  if (numJaGetankt > 0) {
+    const avgPerFueling = totalFuelEuro / numJaGetankt;
+    projFuelEuro = avgPerFueling * Config.typicalFuelings;
+    projFuelEuro = Math.max(Config.minFuelProj, Math.min(Config.maxFuelProj, projFuelEuro));
+  }
+  projFuelEuro = formatNum(projFuelEuro);
+
+  const gesamtEuro = totals.geliefert * Config.costs.delivery +
+                     (totals.shopAbgabe + totals.shopAbholung) * Config.costs.shop +
+                     totals.pickup * Config.costs.pickup;
+
+  const nettEuro = gesamtEuro - totals.euro;
+
+  // Dashboard
+  $(`#${monthId}-sum`).textContent = totals.geliefert + totals.pickup + totals.shopAbgabe + totals.shopAbholung;
+  $(`#${monthId}-rate`).textContent = rate + "%";
+  $(`#${monthId}-completed`).textContent = `${totals.completedDays}/${totals.workDays}`;
+  $(`#${monthId}-liter`).textContent = formatNum(totals.liter, 1);
+  $(`#${monthId}-euro`).textContent = formatNum(totals.euro);
+  $(`#${monthId}-km`).textContent = Math.round(totals.km);
+
+  $(`#${monthId}-proj-gel`).textContent = projGeliefert;
+  $(`#${monthId}-proj-shop`).textContent = projShop;
+  $(`#${monthId}-proj-fuel`).textContent = projFuelEuro;
+
+  // Target progress bars
+  const targetGel = +$('#target-geliefert').value || 4200;
+  const targetGesamt = +$('#target-gesamt').value || 5000;
+
+  const pctGel = targetGel ? Math.min(100, (totals.geliefert / targetGel * 100)) : 0;
+  const projPctGel = targetGel ? Math.min(100, (projGeliefert / targetGel * 100)) : 0;
+  $(`#${monthId}-prog-gel`).value = pctGel;
+  $(`#${monthId}-prog-gel-label`).textContent = `${totals.geliefert} / ${targetGel} (${pctGel.toFixed(1)}%) → Proj. ${projPctGel.toFixed(1)}%`;
+
+  const avgDailyGesamt = totals.completedDays ? gesamtEuro / totals.completedDays : 0;
+  const projGesamt = gesamtEuro + avgDailyGesamt * (totals.workDays - totals.completedDays);
+  const pctGesamt = targetGesamt ? Math.min(100, (gesamtEuro / targetGesamt * 100)) : 0;
+  const projPctGesamt = targetGesamt ? Math.min(100, (projGesamt / targetGesamt * 100)) : 0;
+  $(`#${monthId}-prog-gesamt`).value = pctGesamt;
+  $(`#${monthId}-prog-gesamt-label`).textContent = `${formatNum(gesamtEuro)} / ${formatNum(targetGesamt)} € (${pctGesamt.toFixed(1)}%) → Proj. ${projPctGesamt.toFixed(1)}%`;
+
+  // Totaluri tabel
+  $(`#${monthId}-total-geladen`).textContent = totals.geladen;
+  $(`#${monthId}-total-ungeliefert`).textContent = totals.ungeliefert;
+  $(`#${monthId}-total-geliefert`).textContent = totals.geliefert;
+  $(`#${monthId}-total-pickup`).textContent = totals.pickup;
+  $(`#${monthId}-total-shopAbgabe`).textContent = totals.shopAbgabe;
+  $(`#${monthId}-total-shopAbholung`).textContent = totals.shopAbholung;
+  $(`#${monthId}-total-shopGesamt`).innerHTML = `<span class="bold-total">${totals.shopAbgabe + totals.shopAbholung}</span>`;
+  $(`#${monthId}-total-getankt-ja`).textContent = numJaGetankt;
+  $(`#${monthId}-total-lit`).textContent = formatNum(totals.liter, 1);
+  $(`#${monthId}-total-eur`).textContent = formatNum(totals.euro);
+  $(`#${monthId}-total-pakete-euro`).innerHTML = `<span class="bold-total">${formatNum(totals.geliefert * Config.costs.delivery)}</span>`;
+  $(`#${monthId}-total-shop-euro`).innerHTML = `<span class="bold-total">${formatNum((totals.shopAbgabe + totals.shopAbholung) * Config.costs.shop)}</span>`;
+  $(`#${monthId}-total-retouren-euro`).innerHTML = `<span class="bold-total">${formatNum(totals.pickup * Config.costs.pickup)}</span>`;
+  $(`#${monthId}-total-gesamt-euro`).innerHTML = `<span class="bold-total">${formatNum(gesamtEuro)}</span>`;
+
+  // Final summary
+  $(`#${monthId}-final-geliefert`).textContent = totals.geliefert;
+  $(`#${monthId}-final-shopGesamt`).textContent = totals.shopAbgabe + totals.shopAbholung;
+  $(`#${monthId}-final-pickup`).textContent = totals.pickup;
+  $(`#${monthId}-final-km`).textContent = Math.round(totals.km);
+  $(`#${monthId}-final-pakete-euro`).textContent = formatNum(totals.geliefert * Config.costs.delivery);
+  $(`#${monthId}-final-shop-euro`).textContent = formatNum((totals.shopAbgabe + totals.shopAbholung) * Config.costs.shop);
+  $(`#${monthId}-final-retouren-euro`).textContent = formatNum(totals.pickup * Config.costs.pickup);
+  $(`#${monthId}-final-gesamt-euro`).textContent = formatNum(gesamtEuro);
+  $(`#${monthId}-final-nett-euro`).textContent = formatNum(nettEuro);
+
+  saveData();
+  updateYearChart();
+  updateAnnualStats();
+};
+
+const updateAnnualStats = () => {
+  let totalGeliefert = 0, totalGesamt = 0, totalFuel = 0, totalNett = 0, totalDays = 0;
+  let bestGelMonth = {name: '-', val: 0};
+  let bestGesamtMonth = {name: '-', val: 0};
+
+  let bestDayGel = {date: '-', pakete: 0};
+  let worstDayGel = {date: '-', pakete: Infinity};
+  let bestDayGesamt = {date: '-', euro: 0};
+  let worstDayGesamt = {date: '-', euro: Infinity};
+
+  for (let i = 0; i < 12; i++) {
+    const monthId = `m${i}`;
+    const monthName = Constants.months[i];
+    const gel = parseInt($(`#${monthId}-total-geliefert`)?.textContent || 0);
+    const gesamt = parseFloat($(`#${monthId}-total-gesamt-euro`)?.textContent || 0);
+    const fuel = parseFloat($(`#${monthId}-total-eur`)?.textContent || 0);
+    const nett = gesamt - fuel;
+    const days = parseInt($(`#${monthId}-completed`)?.textContent.split('/')[0] || 0);
+
+    totalGeliefert += gel;
+    totalGesamt += gesamt;
+    totalFuel += fuel;
+    totalNett += nett;
+    totalDays += days;
+
+    if (gel > bestGelMonth.val) bestGelMonth = {name: monthName, val: gel};
+    if (gesamt > bestGesamtMonth.val) bestGesamtMonth = {name: monthName, val: gesamt};
+
+    // Zile individuale
+    const rows = $$(`#${monthId} tr.workday`);
+    rows.forEach(row => {
+      const dayCell = row.querySelector('td:first-child').textContent.trim(); // ex. "5.1"
+      const dayGelStr = row.querySelector('[data-key$="-geliefert"]').value;
+      const dayGel = parseInt(dayGelStr) || 0;
+      const dayEuroStr = row.querySelector('[data-key$="-totalEuro"]').value;
+      const dayEuro = parseFloat(dayEuroStr) || 0;
+
+      if (dayGel > 0 || dayEuro > 0) { // zile cu activitate
+        const fullDate = `${dayCell}.${Config.year}`;
+
+        if (dayGel > bestDayGel.pakete) bestDayGel = {date: fullDate, pakete: dayGel};
+        if (dayGel < worstDayGel.pakete && dayGel > 0) worstDayGel = {date: fullDate, pakete: dayGel};
+
+        if (dayEuro > bestDayGesamt.euro) bestDayGesamt = {date: fullDate, euro: dayEuro};
+        if (dayEuro < worstDayGesamt.euro && dayEuro > 0) worstDayGesamt = {date: fullDate, euro: dayEuro};
+      }
+    });
+  }
+
+  const avgDailyPakete = totalDays ? Math.round(totalGeliefert / totalDays) : 0;
+  const avgDailyNett = totalDays ? formatNum(totalNett / totalDays) : '0.00';
+
+  $('#stats-avg-pakete').textContent = avgDailyPakete;
+  $('#stats-avg-nett').textContent = avgDailyNett;
+  $('#stats-best-gel').textContent = `${bestGelMonth.name} (${bestGelMonth.val})`;
+  $('#stats-best-gesamt').textContent = `${bestGesamtMonth.name} (${formatNum(bestGesamtMonth.val)} €)`;
+
+  $('#stats-best-day-gel').textContent = bestDayGel.date !== '-' ? `${bestDayGel.date} (${bestDayGel.pakete} pakete)` : '-';
+  $('#stats-worst-day-gel').textContent = worstDayGel.date !== '-' ? `${worstDayGel.date} (${worstDayGel.pakete} pakete)` : '-';
+  $('#stats-best-day-gesamt').textContent = bestDayGesamt.date !== '-' ? `${bestDayGesamt.date} (${formatNum(bestDayGesamt.euro)} €)` : '-';
+  $('#stats-worst-day-gesamt').textContent = worstDayGesamt.date !== '-' ? `${worstDayGesamt.date} (${formatNum(worstDayGesamt.euro)} €)` : '-';
+
+  $('#year-geliefert').textContent = totalGeliefert;
+  $('#year-gesamt-euro').textContent = formatNum(totalGesamt);
+  $('#year-fuel-euro').textContent = formatNum(totalFuel);
+  $('#year-nett-euro').textContent = formatNum(totalNett);
+
+  // Comparație vs lună anterioară
+  const active = $('.tabs button.active')?.dataset.tab;
+  if (active && active.startsWith('m')) {
+    const idx = parseInt(active.slice(1));
+    if (idx > 0) {
+      const prev = `m${idx-1}`;
+      const currGel = parseInt($(`#${active}-total-geliefert`)?.textContent || 0);
+      const prevGel = parseInt($(`#${prev}-total-geliefert`)?.textContent || 0);
+      const currGesamt = parseFloat($(`#${active}-total-gesamt-euro`)?.textContent || 0);
+      const prevGesamt = parseFloat($(`#${prev}-total-gesamt-euro`)?.textContent || 0);
+      const diffGel = prevGel ? ((currGel - prevGel) / prevGel * 100).toFixed(1) : '—';
+      const diffGesamt = prevGesamt ? ((currGesamt - prevGesamt) / prevGesamt * 100).toFixed(1) : '—';
+      $('#stats-vs-prev').textContent = `vs ${Constants.months[idx-1]}: Pakete ${diffGel > 0 ? '+' : ''}${diffGel}% | Gesamt € ${diffGesamt > 0 ? '+' : ''}${diffGesamt}%`;
+    } else {
+      $('#stats-vs-prev').textContent = 'Keine vorherige Monat';
+    }
+  } else {
+    $('#stats-vs-prev').textContent = 'Selectează o lună';
+  }
+};
+
+const exportMonthToPDF = async (monthId) => {
+  const element = $(`#${monthId}`);
+  const canvas = await html2canvas(element, {scale: 2});
+  const imgData = canvas.toDataURL('image/png');
+  const pdf = new jsPDF('p', 'mm', 'a4');
+  const width = pdf.internal.pageSize.getWidth();
+  const height = canvas.height * width / canvas.width;
+  pdf.addImage(imgData, 'PNG', 0, 0, width, height);
+  pdf.save(`Hermes_${Constants.months[parseInt(monthId.slice(1))]}_2026.pdf`);
+};
+
+const updateYearChart = () => {
+  const labels = Constants.months;
+  const delivered = [];
+  const gesamtEuro = [];
+
+  for (let i = 0; i < 12; i++) {
+    const m = `m${i}`;
+    const gel = parseInt($(`#${m}-total-geliefert`)?.textContent || 0);
+    const ges = parseFloat($(`#${m}-total-gesamt-euro`)?.textContent || 0);
+    delivered.push(gel);
+    gesamtEuro.push(ges);
+  }
+
+  if (yearChart) yearChart.destroy();
+  const ctx = $('#yearChart').getContext('2d');
+  yearChart = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        { label: 'Gelieferte Pakete', data: delivered, backgroundColor: 'rgba(37,99,235,0.65)', yAxisID: 'y' },
+        { label: 'Gesamt €', data: gesamtEuro, type: 'line', borderColor: '#b45309', yAxisID: 'y1', tension: 0.2 }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        y: { beginAtZero: true, title: { display: true, text: 'Pakete' } },
+        y1: { position: 'right', beginAtZero: true, title: { display: true, text: 'Gesamt €' }, grid: { drawOnChartArea: false } }
+      }
+    }
+  });
+};
+
+const generateCalendar = () => {
+  const tabsEl = $('#tabs');
+  const contentEl = $('#content');
+
+  tabsEl.innerHTML = `<button data-tab="stats">Statistici 2026</button>`;
+
+  Constants.months.forEach((name, idx) => {
+    const monthId = `m${idx}`;
+    tabsEl.innerHTML += `<button data-tab="${monthId}">${name}</button>`;
+
+    let rowsHtml = '';
+    const daysInMonth = new Date(Config.year, idx + 1, 0).getDate();
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      if (idx === 0 && d < 3) continue;
+
+      const date = new Date(Config.year, idx, d);
+      const wd = date.getDay();
+      if (wd === 0) {
+        rowsHtml += `<tr class="sunday"><td colspan="18">— ${d}.${idx+1}.${Config.year} Sonntag — Ruhetag —</td></tr>`;
+        continue;
+      }
+
+      const key = `${monthId}-${d.toString().padStart(2,'0')}`;
+
+      rowsHtml += `
+        <tr class="workday ${wd===1?'monday':''}">
+          <td>${d}.${idx+1}</td>
+          <td>${Constants.weekdays[wd]}</td>
+          <td><input data-key="${key}-kmStart" type="number" min="0" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-kmTag" readonly></td>
+          <td><input data-key="${key}-geladen" type="number" min="0" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-ungeliefert" type="number" min="0" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-geliefert" readonly></td>
+          <td><input data-key="${key}-pickup" type="number" min="0" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-shopAbgabe" type="number" min="0" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-shopAbholung" type="number" min="0" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-shopGesamt" readonly></td>
+          <td><select data-key="${key}-getankt" onchange="calculateMonth('${monthId}')"><option>Nein</option><option>Ja</option></select></td>
+          <td><input data-key="${key}-liter" type="number" min="0" step="0.1" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-euro" type="number" min="0" step="0.01" oninput="calculateMonth('${monthId}')"></td>
+          <td><input data-key="${key}-paketeEuro" readonly></td>
+          <td><input data-key="${key}-shopEuro" readonly></td>
+          <td><input data-key="${key}-retourenEuro" readonly></td>
+          <td><input data-key="${key}-totalEuro" readonly></td>
+        </tr>`;
+    }
+
+    contentEl.innerHTML += `
+      <div class="month" id="${monthId}">
+        <h2>${name} ${Config.year} – Zile completate: <span id="${monthId}-completed">0/0</span></h2>
+        <div style="text-align: center; margin-bottom: 12px;">
+          <button class="month-reset-btn" onclick="if(confirm('Reset ${name}?')) resetMonthData('${monthId}')">Reset ${name}</button>
+          <button class="export-btn" onclick="exportMonthToPDF('${monthId}')">Export ${name} PDF</button>
+        </div>
+
+        <div class="dashboard">
+          <div class="stat">📦 Bewegt <b id="${monthId}-sum">0</b></div>
+          <div class="stat">🎯 Rate <b id="${monthId}-rate">0%</b></div>
+          <div class="stat">🚗 Km <b id="${monthId}-km">0</b></div>
+          <div class="stat">⛽ Real <b id="${monthId}-liter">0</b>L / <b id="${monthId}-euro">0.00</b>€</div>
+          <div class="stat highlight">🔮 Proj. Geliefert <b id="${monthId}-proj-gel">—</b></div>
+          <div class="stat highlight">🔮 Proj. Shop <b id="${monthId}-proj-shop">—</b></div>
+          <div class="stat highlight">🔮 Proj. Fuel € <b id="${monthId}-proj-fuel">450.00</b></div>
+          <div class="stat highlight">🎯 Target Geliefert <progress id="${monthId}-prog-gel" max="100"></progress><div class="progress-label" id="${monthId}-prog-gel-label">0 / 4200 (0%)</div></div>
+          <div class="stat highlight">🎯 Target Gesamt € <progress id="${monthId}-prog-gesamt" max="100"></progress><div class="progress-label" id="${monthId}-prog-gesamt-label">0.00 / 5000.00 € (0%)</div></div>
+        </div>
+
+        <div class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>Datum</th><th>Tag</th>
+                <th>Km Start</th><th>Km Tag</th>
+                <th>Geladen</th><th>Ungeliefert</th><th>Geliefert</th>
+                <th>Retouren</th><th>Shop Abgabe</th><th>Shop Abholung</th>
+                <th>Shop Gesamt</th>
+                <th>Getankt</th><th>Liter</th><th>€</th>
+                <th>Pakete €</th><th>Shop €</th><th>Retouren €</th><th>Gesamt €</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+            <tfoot>
+              <tr class="total-row">
+                <td colspan="4">SUMME</td>
+                <td id="${monthId}-total-geladen">0</td>
+                <td id="${monthId}-total-ungeliefert">0</td>
+                <td id="${monthId}-total-geliefert">0</td>
+                <td id="${monthId}-total-pickup">0</td>
+                <td id="${monthId}-total-shopAbgabe">0</td>
+                <td id="${monthId}-total-shopAbholung">0</td>
+                <td id="${monthId}-total-shopGesamt">0</td>
+                <td id="${monthId}-total-getankt-ja">0</td>
+                <td id="${monthId}-total-lit">0.0</td>
+                <td id="${monthId}-total-eur">0.00</td>
+                <td id="${monthId}-total-pakete-euro">0.00</td>
+                <td id="${monthId}-total-shop-euro">0.00</td>
+                <td id="${monthId}-total-retouren-euro">0.00</td>
+                <td id="${monthId}-total-gesamt-euro">0.00</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+
+        <div class="final-summary">
+          <p>Geliefert: <span id="${monthId}-final-geliefert">0</span></p>
+          <p>Shop Gesamt: <span id="${monthId}-final-shopGesamt">0</span></p>
+          <p>Retouren: <span id="${monthId}-final-pickup">0</span></p>
+          <p>Km: <span id="${monthId}-final-km">0</span></p>
+          <p>Pakete €: <span id="${monthId}-final-pakete-euro">0.00</span></p>
+          <p>Shop €: <span id="${monthId}-final-shop-euro">0.00</span></p>
+          <p>Retouren €: <span id="${monthId}-final-retouren-euro">0.00</span></p>
+          <p class="bold">Gesamt €: <span id="${monthId}-final-gesamt-euro">0.00</span></p>
+          <p><span class="nett-label">Nett Gesamt €:</span> <span id="${monthId}-final-nett-euro">0.00</span></p>
+        </div>
+      </div>`;
+  });
+
+  contentEl.innerHTML += `
+    <div class="stats-page" id="stats">
+      <h2>Statistici Anuale 2026</h2>
+      <div class="stats-grid">
+        <div class="stats-card">Medie zilnică Pakete<br><b id="stats-avg-pakete">0</b></div>
+        <div class="stats-card">Medie zilnică Nett €<br><b id="stats-avg-nett">0.00</b></div>
+        <div class="stats-card">Cea mai bună lună Pakete<br><b id="stats-best-gel">-</b></div>
+        <div class="stats-card">Cea mai bună lună Gesamt €<br><b id="stats-best-gesamt">-</b></div>
+        <div class="stats-card">Cea mai puternică zi (Geliefert)<br><b id="stats-best-day-gel">-</b></div>
+        <div class="stats-card">Cea mai slabă zi (Geliefert)<br><b id="stats-worst-day-gel">-</b></div>
+        <div class="stats-card">Cea mai puternică zi (Gesamt €)<br><b id="stats-best-day-gesamt">-</b></div>
+        <div class="stats-card">Cea mai slabă zi (Gesamt €)<br><b id="stats-worst-day-gesamt">-</b></div>
+        <div class="stats-card">vs lună anterioară<br><b id="stats-vs-prev">Selectează o lună</b></div>
+      </div>
+    </div>`;
+
+  $$('.tabs button').forEach(btn => {
+    btn.onclick = () => {
+      $$('.month, .stats-page').forEach(el => el.classList.remove('active'));
+      $$('.tabs button').forEach(b => b.classList.remove('active'));
+      const target = $(`#${btn.dataset.tab}`);
+      if (target) target.classList.add('active');
+      btn.classList.add('active');
+      updateAnnualStats();
+    };
+  });
+
+  $('#target-geliefert').onchange = saveData;
+  $('#target-gesamt').onchange = saveData;
+
+  $('[data-tab="m0"]').click();
+};
+
+const resetMonthData = monthId => {
+  if (!confirm('Sigur vrei să resetezi toate datele pentru această lună?')) return;
+  $$(`#${monthId} [data-key]`).forEach(el => {
+    if (el.tagName === 'INPUT') el.value = '';
+    if (el.tagName === 'SELECT') el.value = 'Nein';
+  });
+  calculateMonth(monthId);
+};
+
+generateCalendar();
+loadData();
+</script>
+</body>
+</html>
